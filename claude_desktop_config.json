@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "tally": {
+      "command": "node",
+      "args": ["C:\\Users\\ranji\\Downloads\\tally-claude-mcp-server\\claude connect\\mcp-server.mjs"],
+      "env": {
+        "TALLY_HOST": "127.0.0.1",
+        "TALLY_PORT": "9000",
+        "TALLY_COMPANY": "",
+        "TALLY_ALLOW_WRITE": "0",
+        "TALLY_ALLOW_DELETE": "0"
+      }
+    }
+  }
+}

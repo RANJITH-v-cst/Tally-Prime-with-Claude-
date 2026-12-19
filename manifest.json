@@ -1,0 +1,98 @@
+{
+  "manifest_version": "0.3",
+  "name": "tally-claude-mcp-server",
+  "display_name": "Tally Claude MCP Server",
+  "version": "1.0.0",
+  "description": "Query TallyPrime through its HTTP-XML gateway: ledgers, stock, vouchers, sales analytics, trial balance and outstandings, with guarded writes.",
+  "long_description": "Connects Claude to a locally running TallyPrime via the HTTP-XML gateway (port 9000). Includes 21 read/report/power tools plus optional create/import tools that stay off unless enabled. All requests are serialised because the Tally gateway is single threaded, and large date ranges are split by month.",
+  "author": {
+    "name": "Ranji"
+  },
+  "license": "MIT",
+  "keywords": ["tally", "tallyprime", "accounting", "erp", "finance"],
+  "server": {
+    "type": "node",
+    "entry_point": "mcp-server.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/mcp-server.mjs"],
+      "env": {
+        "TALLY_HOST": "${user_config.TALLY_HOST}",
+        "TALLY_PORT": "${user_config.TALLY_PORT}",
+        "TALLY_COMPANY": "${user_config.TALLY_COMPANY}",
+        "TALLY_ALLOW_WRITE": "${user_config.TALLY_ALLOW_WRITE}",
+        "TALLY_ALLOW_DELETE": "${user_config.TALLY_ALLOW_DELETE}"
+      }
+    }
+  },
+  "user_config": {
+    "TALLY_HOST": {
+      "type": "string",
+      "title": "Tally host",
+      "description": "Address of the machine running TallyPrime.",
+      "required": false,
+      "default": "127.0.0.1"
+    },
+    "TALLY_PORT": {
+      "type": "number",
+      "title": "Tally XML port",
+      "description": "TallyPrime HTTP-XML gateway port (F1 > Settings > Connectivity > Client/Server configuration).",
+      "required": false,
+      "default": 9000,
+      "min": 1,
+      "max": 65535
+    },
+    "TALLY_COMPANY": {
+      "type": "string",
+      "title": "Default company",
+      "description": "Exact company name as shown in Tally. Leave blank to use the company currently active in Tally.",
+      "required": false,
+      "default": ""
+    },
+    "TALLY_ALLOW_WRITE": {
+      "type": "boolean",
+      "title": "Enable write tools",
+      "description": "Allow create-ledger, create-voucher and import tools. Writes are off by default and still require confirm=true.",
+      "required": false,
+      "default": false
+    },
+    "TALLY_ALLOW_DELETE": {
+      "type": "boolean",
+      "title": "Allow deletes in imports",
+      "description": "Permit ACTION=\"Delete\" in raw XML imports. Needs write tools enabled too. Back up the company first.",
+      "required": false,
+      "default": false
+    }
+  },
+  "tools": [
+    { "name": "tally_status", "description": "Check gateway connectivity and list loaded companies." },
+    { "name": "tally_list_companies", "description": "List companies loaded in TallyPrime." },
+    { "name": "tally_list_ledgers", "description": "List ledgers with balances, GST/contact and bank details." },
+    { "name": "tally_get_ledger", "description": "Full details of one ledger by exact name." },
+    { "name": "tally_list_stock_items", "description": "List stock items with quantities, values and optional HSN." },
+    { "name": "tally_list_masters", "description": "List any master type such as groups, godowns or voucher types." },
+    { "name": "tally_clear_cache", "description": "Drop the short-lived master-data cache." },
+    { "name": "tally_get_vouchers", "description": "Fetch and filter vouchers for a date range, month by month." },
+    { "name": "tally_get_voucher", "description": "Find one voucher by number with all ledger and item lines." },
+    { "name": "tally_ledger_statement", "description": "Ledger statement with running balance and a self-check against Tally." },
+    { "name": "tally_sales_report", "description": "Sales/purchase report in item-wise or invoice-wise layout." },
+    { "name": "tally_sales_analytics", "description": "Aggregate sales by month, party, family, item or item group." },
+    { "name": "tally_trial_balance", "description": "Trial balance rolled up by primary group, group or ledger." },
+    { "name": "tally_outstandings", "description": "Bill-wise receivables/payables with ageing buckets." },
+    { "name": "tally_daybook", "description": "Day book summary and voucher list for a date or range." },
+    { "name": "tally_run_collection", "description": "Run a custom read-only TDL collection." },
+    { "name": "tally_export_report", "description": "Export any native or custom TDL report by name." },
+    { "name": "tally_reference", "description": "Look up confirmed Tally field names, TDL syntax and gotchas." },
+    { "name": "tally_create_ledger", "description": "Create a ledger, preview first, requires confirm=true." },
+    { "name": "tally_create_voucher", "description": "Create a balanced accounting or item voucher, preview first." },
+    { "name": "tally_import_xml", "description": "Import raw Tally XML with dry run and delete guards." }
+  ],
+  "tools_generated": false,
+  "prompts_generated": true,
+  "compatibility": {
+    "platforms": ["win32", "darwin", "linux"],
+    "runtimes": {
+      "node": ">=18"
+    }
+  }
+}

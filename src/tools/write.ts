@@ -1,0 +1,209 @@
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { config } from "../config.js";
+import { clearCache, postXml } from "../tally/client.js";
+import { esc, parseXml, toTallyDate } from "../tally/xml.js";
+import { DESTRUCTIVE, WRITE, guard, isoDate, ok, round2 } from "./helpers.js";
+
+/* ---------- guard rails ---------- */
+
+function requireWriteMode(companyName: string | undefined): string {
+  if (!config.allowWrite) {
+    throw new Error("Write tools are disabled. Set TALLY_ALLOW_WRITE=1 in the server environment to enable them (read-only by default).");
+  }
+  const c = companyName || config.defaultCompany;
+  if (!c) throw new Error("Writes must name the company explicitly ('company' argument or TALLY_COMPANY). The active company is never assumed for writes.");
+  return c;
+}
+
+function importEnvelope(companyName: string, reportName: string, messageXml: string): string {
+  return (
+    `<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER><BODY><IMPORTDATA>` +
+    `<REQUESTDESC><REPORTNAME>${esc(reportName)}</REPORTNAME><STATICVARIABLES><SVCURRENTCOMPANY>${esc(companyName)}</SVCURRENTCOMPANY></STATICVARIABLES></REQUESTDESC>` +
+    `<REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">${messageXml}</TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>`
+  );
+}
+
+async function sendImport(xml: string) {
+  const resp = await postXml(xml, { allowTallyError: true, retries: 0 });
+  const parsed = parseXml(resp);
+  const r = parsed?.ENVELOPE?.BODY?.DATA?.IMPORTRESULT ?? parsed?.ENVELOPE?.RESPONSE ?? parsed?.RESPONSE ?? parsed?.ENVELOPE ?? {};
+  const pick = (k: string) => (r?.[k] !== undefined ? Number(typeof r[k] === "object" ? r[k]["#text"] : r[k]) : undefined);
+  const lineErrors = [...resp.matchAll(/<LINEERROR>([\s\S]*?)<\/LINEERROR>/gi)].map((m) => m[1].trim());
+  const result = { created: pick("CREATED"), altered: pick("ALTERED"), deleted: pick("DELETED"), cancelled: pick("CANCELLED"), errors: pick("ERRORS"), exceptions: pick("EXCEPTIONS"), lineErrors };
+  const failed = (result.errors ?? 0) > 0 || (result.exceptions ?? 0) > 0 || lineErrors.length > 0;
+  clearCache();
+  return { success: !failed, ...result, rawResponse: failed ? resp.slice(0, 2000) : undefined };
+}
+
+const preview = (xml: string) => ({
+  mode: "PREVIEW ONLY - nothing was sent to Tally",
+  next: "Review the XML. Call again with confirm=true to import.",
+  xml,
+});
+
+/* ---------- tools ---------- */
+
+export function registerWriteTools(server: McpServer) {
+  server.registerTool(
+    "tally_create_ledger",
+    {
+      title: "Create a ledger (guarded write)",
+      description:
+        "Create a ledger master. Needs TALLY_ALLOW_WRITE=1, an explicit company, and confirm=true; without confirm it only returns the XML preview. Existing names are NOT overwritten (Tally rejects duplicates). Opening balance: positive = Cr, negative = Dr.",
+      inputSchema: {
+        company: z.string().describe("Exact company name (required for writes)"),
+        name: z.string(),
+        parent: z.string().describe("Existing group, e.g. 'Sundry Debtors'"),
+        openingBalance: z.number().default(0).describe("Positive = Cr, negative = Dr"),
+        gstin: z.string().optional(),
+        gstRegistrationType: z.enum(["Regular", "Composition", "Unregistered", "Consumer", "Unknown"]).optional(),
+        state: z.string().optional(),
+        address: z.array(z.string()).default([]).describe("Address lines"),
+        pincode: z.string().optional(),
+        phone: z.string().optional(),
+        email: z.string().optional(),
+        confirm: z.boolean().default(false),
+      },
+      annotations: WRITE,
+    },
+    async (a) =>
+      guard(async () => {
+        const c = requireWriteMode(a.company);
+        const addr = a.address.length ? `<LEDMAILINGDETAILS.LIST><ADDRESS.LIST TYPE="String">${a.address.map((l) => `<ADDRESS>${esc(l)}</ADDRESS>`).join("")}</ADDRESS.LIST>${a.pincode ? `<PINCODE>${esc(a.pincode)}</PINCODE>` : ""}</LEDMAILINGDETAILS.LIST>` : "";
+        const msg =
+          `<LEDGER NAME="${esc(a.name)}" ACTION="Create"><NAME>${esc(a.name)}</NAME><PARENT>${esc(a.parent)}</PARENT>` +
+          `<OPENINGBALANCE>${a.openingBalance}</OPENINGBALANCE>` +
+          (a.gstin ? `<PARTYGSTIN>${esc(a.gstin)}</PARTYGSTIN>` : "") +
+          (a.gstRegistrationType ? `<GSTREGISTRATIONTYPE>${esc(a.gstRegistrationType)}</GSTREGISTRATIONTYPE>` : "") +
+          (a.state ? `<LEDSTATENAME>${esc(a.state)}</LEDSTATENAME>` : "") +
+          (a.phone ? `<LEDGERPHONE>${esc(a.phone)}</LEDGERPHONE>` : "") +
+          (a.email ? `<EMAIL>${esc(a.email)}</EMAIL>` : "") +
+          addr +
+          `</LEDGER>`;
+        const xml = importEnvelope(c, "All Masters", msg);
+        if (!a.confirm) return ok(preview(xml));
+        return ok(await sendImport(xml));
+      })
+  );
+
+  server.registerTool(
+    "tally_create_voucher",
+    {
+      title: "Create a voucher (guarded write)",
+      description:
+        "Create an accounting voucher (Receipt, Payment, Journal, Contra, Sales/Purchase in accounting-invoice mode) or an item invoice. Needs TALLY_ALLOW_WRITE=1, explicit company and confirm=true; without confirm you only get the XML preview. Entries must balance (total Dr = total Cr) or the call is rejected before reaching Tally. Ledgers, stock items and voucher type must already exist. Voucher numbering: leave voucherNumber empty to let Tally auto-number.",
+      inputSchema: {
+        company: z.string().describe("Exact company name (required for writes)"),
+        voucherType: z.string().describe("Existing voucher type, e.g. Receipt"),
+        date: isoDate("Voucher date"),
+        voucherNumber: z.string().optional(),
+        party: z.string().optional().describe("Party ledger name (PartyLedgerName)"),
+        narration: z.string().default(""),
+        reference: z.string().optional(),
+        entries: z
+          .array(z.object({ ledger: z.string(), side: z.enum(["Dr", "Cr"]), amount: z.number().positive() }))
+          .min(1)
+          .describe("Ledger lines. Sum of Dr must equal sum of Cr. Accounting vouchers need 2+ lines. For item invoices give the party line plus any tax/round-off lines here; the sales/purchase ledger comes from the item lines."),
+        items: z
+          .array(
+            z.object({
+              item: z.string(),
+              qty: z.number().positive(),
+              unit: z.string().default("Nos"),
+              rate: z.number().nonnegative(),
+              ledger: z.string().describe("Sales/Purchase ledger for this line"),
+              godown: z.string().optional(),
+              amount: z.number().optional().describe("Defaults to qty x rate"),
+            })
+          )
+          .default([])
+          .describe("Item lines (item invoice). Their amounts take part in the Dr = Cr balance check on the opposite side of the party."),
+        isInvoice: z.boolean().default(false),
+        confirm: z.boolean().default(false),
+      },
+      annotations: WRITE,
+    },
+    async (a) =>
+      guard(async () => {
+        const c = requireWriteMode(a.company);
+        if (a.items.length === 0 && a.entries.length < 2) throw new Error("An accounting voucher needs at least two ledger entries (one Dr, one Cr).");
+        const itemTotal = a.items.reduce((s, i) => s + (i.amount ?? i.qty * i.rate), 0);
+        const dr = a.entries.filter((e) => e.side === "Dr").reduce((s, e) => s + e.amount, 0);
+        const cr = a.entries.filter((e) => e.side === "Cr").reduce((s, e) => s + e.amount, 0);
+        // Item lines sit on the opposite side to the party line (Sales: party Dr, items Cr; Purchase: party Cr, items Dr).
+        const partyEntry = a.entries.find((e) => e.ledger === a.party);
+        const itemsSide: "Dr" | "Cr" = partyEntry ? (partyEntry.side === "Dr" ? "Cr" : "Dr") : "Cr";
+        const totalDr = dr + (itemsSide === "Dr" ? itemTotal : 0);
+        const totalCr = cr + (itemsSide === "Cr" ? itemTotal : 0);
+        if (Math.abs(totalDr - totalCr) > 0.01) {
+          throw new Error(`Voucher does not balance: Dr ${round2(totalDr)} vs Cr ${round2(totalCr)} (difference ${round2(totalDr - totalCr)}). Nothing was sent.`);
+        }
+        const isInv = a.isInvoice || a.items.length > 0;
+        const ledgerLine = (e: { ledger: string; side: "Dr" | "Cr"; amount: number }) =>
+          `<ALLLEDGERENTRIES.LIST><LEDGERNAME>${esc(e.ledger)}</LEDGERNAME><ISDEEMEDPOSITIVE>${e.side === "Dr" ? "Yes" : "No"}</ISDEEMEDPOSITIVE>` +
+          `<ISPARTYLEDGER>${e.ledger === a.party ? "Yes" : "No"}</ISPARTYLEDGER><AMOUNT>${e.side === "Dr" ? -e.amount : e.amount}</AMOUNT></ALLLEDGERENTRIES.LIST>`;
+        const itemLine = (i: (typeof a.items)[number]) => {
+          const amt = i.amount ?? i.qty * i.rate;
+          const deemed = itemsSide === "Dr" ? "Yes" : "No";
+          const signed = itemsSide === "Dr" ? -amt : amt;
+          return (
+            `<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>${esc(i.item)}</STOCKITEMNAME><ISDEEMEDPOSITIVE>${deemed}</ISDEEMEDPOSITIVE>` +
+            `<RATE>${i.rate}/${esc(i.unit)}</RATE><AMOUNT>${signed}</AMOUNT><ACTUALQTY>${i.qty} ${esc(i.unit)}</ACTUALQTY><BILLEDQTY>${i.qty} ${esc(i.unit)}</BILLEDQTY>` +
+            `<BATCHALLOCATIONS.LIST>${i.godown ? `<GODOWNNAME>${esc(i.godown)}</GODOWNNAME>` : ""}<BATCHNAME>Primary Batch</BATCHNAME><AMOUNT>${signed}</AMOUNT><ACTUALQTY>${i.qty} ${esc(i.unit)}</ACTUALQTY><BILLEDQTY>${i.qty} ${esc(i.unit)}</BILLEDQTY></BATCHALLOCATIONS.LIST>` +
+            `<ACCOUNTINGALLOCATIONS.LIST><LEDGERNAME>${esc(i.ledger)}</LEDGERNAME><ISDEEMEDPOSITIVE>${deemed}</ISDEEMEDPOSITIVE><AMOUNT>${signed}</AMOUNT></ACCOUNTINGALLOCATIONS.LIST></ALLINVENTORYENTRIES.LIST>`
+          );
+        };
+        const msg =
+          `<VOUCHER VCHTYPE="${esc(a.voucherType)}" ACTION="Create" OBJVIEW="${isInv && a.items.length ? "Invoice Voucher View" : "Accounting Voucher View"}">` +
+          `<DATE>${toTallyDate(a.date)}</DATE><VOUCHERTYPENAME>${esc(a.voucherType)}</VOUCHERTYPENAME>` +
+          (a.voucherNumber ? `<VOUCHERNUMBER>${esc(a.voucherNumber)}</VOUCHERNUMBER>` : "") +
+          (a.party ? `<PARTYLEDGERNAME>${esc(a.party)}</PARTYLEDGERNAME>` : "") +
+          (a.reference ? `<REFERENCE>${esc(a.reference)}</REFERENCE>` : "") +
+          (a.narration ? `<NARRATION>${esc(a.narration)}</NARRATION>` : "") +
+          (isInv && a.items.length ? `<ISINVOICE>Yes</ISINVOICE>` : "") +
+          a.entries.map(ledgerLine).join("") +
+          a.items.map(itemLine).join("") +
+          `</VOUCHER>`;
+        const xml = importEnvelope(c, "Vouchers", msg);
+        if (!a.confirm) return ok(preview(xml));
+        return ok(await sendImport(xml));
+      })
+  );
+
+  server.registerTool(
+    "tally_import_xml",
+    {
+      title: "Import raw Tally XML (guarded, advanced)",
+      description:
+        "Send a complete Tally <ENVELOPE> import request as-is (masters, vouchers, alterations). Needs TALLY_ALLOW_WRITE=1 and confirm=true. Requests containing ACTION=\"Delete\" are refused unless TALLY_ALLOW_DELETE=1 is also set. Without confirm you get a dry-run summary only. Back up the company before bulk imports.",
+      inputSchema: {
+        xml: z.string().min(20).describe("Full request XML starting with <ENVELOPE>"),
+        confirm: z.boolean().default(false),
+      },
+      annotations: DESTRUCTIVE,
+    },
+    async (a) =>
+      guard(async () => {
+        if (!config.allowWrite) throw new Error("Write tools are disabled. Set TALLY_ALLOW_WRITE=1 to enable.");
+        const x = a.xml.trim();
+        if (!/^<ENVELOPE[\s>]/i.test(x)) throw new Error("XML must start with <ENVELOPE>.");
+        if (!/<TALLYREQUEST>\s*Import/i.test(x)) throw new Error("Only Import Data requests are accepted here. Use tally_export_report / tally_run_collection for reads.");
+        const deleting = /ACTION\s*=\s*"(Delete)"/i.test(x);
+        if (deleting && !config.allowDelete) throw new Error('This request deletes records (ACTION="Delete"). Set TALLY_ALLOW_DELETE=1 to permit deletes.');
+        if (!/<SVCURRENTCOMPANY>[^<]+<\/SVCURRENTCOMPANY>/i.test(x) && !config.defaultCompany) {
+          throw new Error("The XML must name its company via <SVCURRENTCOMPANY> (writes never fall back to the active company).");
+        }
+        if (!a.confirm) {
+          return ok({
+            mode: "DRY RUN - nothing was sent",
+            bytes: x.length,
+            actions: [...new Set([...x.matchAll(/ACTION\s*=\s*"(\w+)"/gi)].map((m) => m[1]))],
+            deletes: deleting,
+            next: "Call again with confirm=true to import.",
+          });
+        }
+        return ok(await sendImport(x));
+      })
+  );
+}
