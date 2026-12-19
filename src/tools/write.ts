@@ -50,7 +50,7 @@ export function registerWriteTools(server: McpServer) {
     {
       title: "Create a ledger (guarded write)",
       description:
-        "Create a ledger master. Needs TALLY_ALLOW_WRITE=1, an explicit company, and confirm=true; without confirm it only returns the XML preview. Existing names are NOT overwritten (Tally rejects duplicates). Opening balance: positive = Cr, negative = Dr.",
+        "Create a ledger master. Needs TALLY_ALLOW_WRITE=1, an explicit company, and confirm=true; without confirm it only returns the XML preview. Existing names are NOT overwritten (Tally rejects duplicates). Opening balance: positive = Cr, negative = Dr. Supports GST registration details, mailing address, contacts and bill-wise tracking (field names taken from TallyPrime master exports).",
       inputSchema: {
         company: z.string().describe("Exact company name (required for writes)"),
         name: z.string(),
@@ -58,11 +58,18 @@ export function registerWriteTools(server: McpServer) {
         openingBalance: z.number().default(0).describe("Positive = Cr, negative = Dr"),
         gstin: z.string().optional(),
         gstRegistrationType: z.enum(["Regular", "Composition", "Unregistered", "Consumer", "Unknown"]).optional(),
-        state: z.string().optional(),
-        address: z.array(z.string()).default([]).describe("Address lines"),
+        gstTypeOfSupply: z.enum(["Goods", "Services"]).optional().describe("GST supply type from the Tally master export"),
+        state: z.string().optional().describe("State name, used as place of supply in GST details"),
+        address: z.array(z.string()).default([]).describe("Mailing address lines"),
         pincode: z.string().optional(),
         phone: z.string().optional(),
+        mobile: z.string().optional(),
+        contactPerson: z.string().optional(),
         email: z.string().optional(),
+        country: z.string().default("India"),
+        billwise: z.boolean().default(false).describe("Enable bill-by-bill tracking"),
+        narration: z.string().default(""),
+        applicableFrom: isoDate("Effective date for GST / mailing details").optional().describe("Defaults to today"),
         confirm: z.boolean().default(false),
       },
       annotations: WRITE,
@@ -70,16 +77,44 @@ export function registerWriteTools(server: McpServer) {
     async (a) =>
       guard(async () => {
         const c = requireWriteMode(a.company);
-        const addr = a.address.length ? `<LEDMAILINGDETAILS.LIST><ADDRESS.LIST TYPE="String">${a.address.map((l) => `<ADDRESS>${esc(l)}</ADDRESS>`).join("")}</ADDRESS.LIST>${a.pincode ? `<PINCODE>${esc(a.pincode)}</PINCODE>` : ""}</LEDMAILINGDETAILS.LIST>` : "";
+        const eff = a.applicableFrom ? toTallyDate(a.applicableFrom) : new Date().toISOString().slice(0, 10).replace(/-/g, "");
+        const addr = a.address.length
+          ? `<LEDMAILINGDETAILS.LIST><APPLICABLEFROM>${eff}</APPLICABLEFROM><MAILINGNAME>${esc(a.name)}</MAILINGNAME>` +
+            `<ADDRESS.LIST TYPE="String">${a.address.map((l) => `<ADDRESS>${esc(l)}</ADDRESS>`).join("")}</ADDRESS.LIST>` +
+            (a.pincode ? `<PINCODE>${esc(a.pincode)}</PINCODE>` : "") +
+            (a.state ? `<STATE>${esc(a.state)}</STATE>` : "") +
+            `<COUNTRY>${esc(a.country)}</COUNTRY></LEDMAILINGDETAILS.LIST>`
+          : "";
+        const gstDetail =
+          a.gstin || a.gstRegistrationType || a.state
+            ? `<LEDGSTREGDETAILS.LIST><APPLICABLEFROM>${eff}</APPLICABLEFROM>` +
+              (a.gstRegistrationType ? `<GSTREGISTRATIONTYPE>${esc(a.gstRegistrationType)}</GSTREGISTRATIONTYPE>` : "") +
+              (a.state ? `<STATE>${esc(a.state)}</STATE><PLACEOFSUPPLY>${esc(a.state)}</PLACEOFSUPPLY>` : "") +
+              (a.gstin ? `<GSTIN>${esc(a.gstin)}</GSTIN>` : "") +
+              `</LEDGSTREGDETAILS.LIST>`
+            : "";
+        const contact =
+          a.contactPerson || a.phone
+            ? `<CONTACTDETAILS.LIST>` +
+              (a.contactPerson ? `<NAME>${esc(a.contactPerson)}</NAME>` : "") +
+              (a.phone ? `<PHONENUMBER>${esc(a.phone)}</PHONENUMBER>` : "") +
+              `<COUNTRYISDCODE>+91</COUNTRYISDCODE></CONTACTDETAILS.LIST>`
+            : "";
         const msg =
           `<LEDGER NAME="${esc(a.name)}" ACTION="Create"><NAME>${esc(a.name)}</NAME><PARENT>${esc(a.parent)}</PARENT>` +
           `<OPENINGBALANCE>${a.openingBalance}</OPENINGBALANCE>` +
+          `<ISBILLWISEON>${a.billwise ? "Yes" : "No"}</ISBILLWISEON>` +
+          (a.gstin || a.gstRegistrationType || a.gstTypeOfSupply ? "<GSTAPPLICABLE>Applicable</GSTAPPLICABLE>" : "") +
           (a.gstin ? `<PARTYGSTIN>${esc(a.gstin)}</PARTYGSTIN>` : "") +
           (a.gstRegistrationType ? `<GSTREGISTRATIONTYPE>${esc(a.gstRegistrationType)}</GSTREGISTRATIONTYPE>` : "") +
+          (a.gstTypeOfSupply ? `<GSTTYPEOFSUPPLY>${esc(a.gstTypeOfSupply)}</GSTTYPEOFSUPPLY>` : "") +
           (a.state ? `<LEDSTATENAME>${esc(a.state)}</LEDSTATENAME>` : "") +
           (a.phone ? `<LEDGERPHONE>${esc(a.phone)}</LEDGERPHONE>` : "") +
+          (a.mobile ? `<LEDGERMOBILE>${esc(a.mobile)}</LEDGERMOBILE>` : "") +
+          (a.contactPerson ? `<LEDGERCONTACT>${esc(a.contactPerson)}</LEDGERCONTACT>` : "") +
           (a.email ? `<EMAIL>${esc(a.email)}</EMAIL>` : "") +
-          addr +
+          (a.narration ? `<NARRATION>${esc(a.narration)}</NARRATION>` : "") +
+          addr + gstDetail + contact +
           `</LEDGER>`;
         const xml = importEnvelope(c, "All Masters", msg);
         if (!a.confirm) return ok(preview(xml));
@@ -166,6 +201,74 @@ export function registerWriteTools(server: McpServer) {
           a.items.map(itemLine).join("") +
           `</VOUCHER>`;
         const xml = importEnvelope(c, "Vouchers", msg);
+        if (!a.confirm) return ok(preview(xml));
+        return ok(await sendImport(xml));
+      })
+  );
+
+  server.registerTool(
+    "tally_create_stock_item",
+    {
+      title: "Create a stock item (guarded write)",
+      description:
+        "Create a stock item master. Needs TALLY_ALLOW_WRITE=1, an explicit company and confirm=true; without confirm you only get the XML preview. Field names follow TallyPrime stock-item exports: Parent, Category, BaseUnits, opening balance, GST rate details (IGST splits into CGST/SGST), HSN and batch/godown allocations. The stock group, category, unit and godown must already exist. Existing names are NOT overwritten (Tally rejects duplicates).",
+      inputSchema: {
+        company: z.string().describe("Exact company name (required for writes)"),
+        name: z.string(),
+        parent: z.string().default("Primary").describe("Existing stock group"),
+        category: z.string().default("Not Applicable").describe("Existing stock category"),
+        baseUnit: z.string().default("Nos").describe("Existing unit, e.g. Nos, Kgs, Bag"),
+        openingQty: z.number().optional().describe("Opening quantity in baseUnit"),
+        openingValue: z.number().optional().describe("Opening value; requires openingQty"),
+        gstRate: z.number().nonnegative().optional().describe("IGST rate in percent; CGST and SGST are set to half"),
+        gstTypeOfSupply: z.enum(["Goods", "Services"]).default("Goods").describe("GST supply type from the Tally master export"),
+        hsnCode: z.string().optional(),
+        godown: z.string().optional(),
+        batch: z.string().default("Primary Batch"),
+        batchwise: z.boolean().default(false).describe("Track batches"),
+        costingMethod: z.string().optional().describe("e.g. Avg. Cost"),
+        valuationMethod: z.string().optional().describe("e.g. Avg. Price"),
+        narration: z.string().default(""),
+        applicableFrom: isoDate("Effective date for GST / HSN details").optional().describe("Defaults to today"),
+        confirm: z.boolean().default(false),
+      },
+      annotations: WRITE,
+    },
+    async (a) =>
+      guard(async () => {
+        const c = requireWriteMode(a.company);
+        if (a.openingValue !== undefined && a.openingQty === undefined) throw new Error("openingValue requires openingQty. Nothing was sent.");
+        const eff = a.applicableFrom ? toTallyDate(a.applicableFrom) : new Date().toISOString().slice(0, 10).replace(/-/g, "");
+        const opening =
+          a.openingQty !== undefined
+            ? `<OPENINGBALANCE> ${a.openingQty} ${esc(a.baseUnit)}</OPENINGBALANCE>` +
+              (a.openingValue !== undefined ? `<OPENINGVALUE>${a.openingValue}</OPENINGVALUE>` : "")
+            : "";
+        const rateRow = (head: string, rate: number) =>
+          `<RATEDETAILS.LIST><GSTRATEDUTYHEAD>${head}</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE><GSTRATE>${rate}</GSTRATE></RATEDETAILS.LIST>`;
+        const half = round2((a.gstRate ?? 0) / 2);
+        const gst =
+          a.gstRate !== undefined
+            ? `<GSTAPPLICABLE>Applicable</GSTAPPLICABLE><GSTDETAILS.LIST><APPLICABLEFROM>${eff}</APPLICABLEFROM><CALCULATIONTYPE>On Value</CALCULATIONTYPE><TAXABILITY>Taxable</TAXABILITY><STATEWISEDETAILS.LIST><STATENAME>Any</STATENAME>${rateRow("CGST", half)}${rateRow("SGST/UTGST", half)}${rateRow("IGST", a.gstRate)}</STATEWISEDETAILS.LIST></GSTDETAILS.LIST>`
+            : "<GSTAPPLICABLE>Not Applicable</GSTAPPLICABLE>";
+        const hsn = a.hsnCode
+          ? `<HSNDETAILS.LIST><APPLICABLEFROM>${eff}</APPLICABLEFROM><HSNCODE>${esc(a.hsnCode)}</HSNCODE><SRCOFHSNDETAILS>Specify Details Here</SRCOFHSNDETAILS></HSNDETAILS.LIST>`
+          : "";
+        const batchAlloc =
+          a.godown || a.batch !== "Primary Batch" || a.openingQty !== undefined
+            ? `<BATCHALLOCATIONS.LIST>${a.godown ? `<GODOWNNAME>${esc(a.godown)}</GODOWNNAME>` : ""}<BATCHNAME>${esc(a.batch)}</BATCHNAME>${opening}</BATCHALLOCATIONS.LIST>`
+            : "";
+        const msg =
+          `<STOCKITEM NAME="${esc(a.name)}" ACTION="Create"><NAME>${esc(a.name)}</NAME><PARENT>${esc(a.parent)}</PARENT>` +
+          `<CATEGORY>${esc(a.category)}</CATEGORY><BASEUNITS>${esc(a.baseUnit)}</BASEUNITS>` +
+          `<GSTTYPEOFSUPPLY>${esc(a.gstTypeOfSupply)}</GSTTYPEOFSUPPLY>` +
+          (a.batchwise ? "<ISBATCHWISEON>Yes</ISBATCHWISEON>" : "") +
+          (a.costingMethod ? `<COSTINGMETHOD>${esc(a.costingMethod)}</COSTINGMETHOD>` : "") +
+          (a.valuationMethod ? `<VALUATIONMETHOD>${esc(a.valuationMethod)}</VALUATIONMETHOD>` : "") +
+          (a.narration ? `<NARRATION>${esc(a.narration)}</NARRATION>` : "") +
+          opening + gst + hsn + batchAlloc +
+          `</STOCKITEM>`;
+        const xml = importEnvelope(c, "All Masters", msg);
         if (!a.confirm) return ok(preview(xml));
         return ok(await sendImport(xml));
       })

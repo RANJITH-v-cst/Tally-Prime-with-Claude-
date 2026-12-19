@@ -52,7 +52,8 @@ async function main() {
 
   const tools = await c.listTools();
   const names = tools.tools.map((t) => t.name);
-  check(`lists tools (${names.length})`, names.length >= 20, names);
+  check(`lists tools (${names.length})`, names.length >= 22, names);
+  check("create tools registered", names.includes("tally_create_ledger") && names.includes("tally_create_stock_item") && names.includes("tally_create_voucher"), names);
   check("all tools have annotations", tools.tools.every((t) => t.annotations !== undefined));
   const prompts = await c.listPrompts();
   check("prompts registered", prompts.prompts.length === 5, prompts.prompts.map((p) => p.name));
@@ -128,6 +129,8 @@ async function main() {
 
   r = await call(c, "tally_create_ledger", { company: "Demo Traders", name: "New Co", parent: "Sundry Debtors" });
   check("write blocked in read-only mode", r.isError && /TALLY_ALLOW_WRITE/.test(r.text), r.text);
+  r = await call(c, "tally_create_stock_item", { company: "Demo Traders", name: "New Stock", parent: "Products" });
+  check("stock-item write blocked in read-only mode", r.isError && /TALLY_ALLOW_WRITE/.test(r.text), r.text);
   check("no import reached Tally", mock.state.imports.length === 0);
 
   // concurrency: fire many calls at once; gateway must never see >1 in flight
@@ -143,12 +146,50 @@ async function main() {
 
   console.log("\n== write-enabled server ==");
   const w = await connect({ ...base, TALLY_ALLOW_WRITE: "1", TALLY_ALLOW_DELETE: "0" });
-  r = await call(w, "tally_create_ledger", { company: "Demo Traders", name: "New & Co <1>", parent: "Sundry Debtors", openingBalance: -500, gstin: "33AAAAA0000A1Z5", address: ["1 St"] });
+  r = await call(w, "tally_create_ledger", {
+    company: "Demo Traders", name: "New & Co <1>", parent: "Sundry Debtors", openingBalance: -500,
+    gstin: "33AAAAA0000A1Z5", gstRegistrationType: "Regular", gstTypeOfSupply: "Services", state: "Tamil Nadu",
+    address: ["1 St"], pincode: "641001", mobile: "9999999999", contactPerson: "Ravi", billwise: true,
+    applicableFrom: "2026-06-01",
+  });
   check("create_ledger preview only (no confirm), XML escaped", r.json?.mode?.startsWith("PREVIEW") && r.json.xml.includes("New &amp; Co &lt;1&gt;") && mock.state.imports.length === 0, r.text);
+  check("create_ledger XML has GST/address/contact/billwise fields from master exports",
+    r.json?.xml?.includes("<GSTAPPLICABLE>Applicable</GSTAPPLICABLE>") &&
+      r.json.xml.includes("<LEDGSTREGDETAILS.LIST>") && r.json.xml.includes("<GSTIN>33AAAAA0000A1Z5</GSTIN>") &&
+      r.json.xml.includes("<GSTTYPEOFSUPPLY>Services</GSTTYPEOFSUPPLY>") &&
+      r.json.xml.includes("<LEDMAILINGDETAILS.LIST>") && r.json.xml.includes("<ADDRESS>1 St</ADDRESS>") &&
+      r.json.xml.includes("<LEDGERMOBILE>9999999999</LEDGERMOBILE>") && r.json.xml.includes("<LEDGERCONTACT>Ravi</LEDGERCONTACT>") &&
+      r.json.xml.includes("<ISBILLWISEON>Yes</ISBILLWISEON>"), r.text);
   r = await call(w, "tally_create_ledger", { company: "Demo Traders", name: "New Co", parent: "Sundry Debtors", confirm: true });
   check("create_ledger confirmed -> created=1", r.json?.success === true && r.json.created === 1 && mock.state.imports.length === 1, r.text);
   r = await call(w, "tally_create_ledger", { company: "Demo Traders", name: "FAIL-ME", parent: "Nope", confirm: true });
   check("import failure reported (success=false + LINEERROR)", r.json?.success === false && r.json.lineErrors[0].includes("parent group"), r.text);
+
+  const importsBeforeStock = mock.state.imports.length;
+  r = await call(w, "tally_create_stock_item", {
+    company: "Demo Traders", name: "Widget X", parent: "Products", baseUnit: "Nos",
+    openingQty: 10, openingValue: 1000, gstRate: 18, hsnCode: "85044030",
+    godown: "Main Location", batchwise: true, costingMethod: "Avg. Cost", valuationMethod: "Avg. Price",
+    applicableFrom: "2026-06-01",
+  });
+  check("create_stock_item preview has GST/HSN/opening/batch XML and sends nothing",
+    r.json?.mode?.startsWith("PREVIEW") &&
+      r.json.xml.includes('<STOCKITEM NAME="Widget X" ACTION="Create">') &&
+      r.json.xml.includes("<BASEUNITS>Nos</BASEUNITS>") &&
+      r.json.xml.includes("<OPENINGBALANCE> 10 Nos</OPENINGBALANCE>") &&
+      r.json.xml.includes("<OPENINGVALUE>1000</OPENINGVALUE>") &&
+      r.json.xml.includes("<GSTTYPEOFSUPPLY>Goods</GSTTYPEOFSUPPLY>") &&
+      r.json.xml.includes("<GSTRATEDUTYHEAD>CGST</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE><GSTRATE>9</GSTRATE>") &&
+      r.json.xml.includes("<GSTRATEDUTYHEAD>IGST</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE><GSTRATE>18</GSTRATE>") &&
+      r.json.xml.includes("<HSNCODE>85044030</HSNCODE>") &&
+      r.json.xml.includes("<GODOWNNAME>Main Location</GODOWNNAME>") &&
+      r.json.xml.includes("<BATCHNAME>Primary Batch</BATCHNAME>") &&
+      r.json.xml.includes("<ISBATCHWISEON>Yes</ISBATCHWISEON>") &&
+      mock.state.imports.length === importsBeforeStock, r.text);
+  r = await call(w, "tally_create_stock_item", { company: "Demo Traders", name: "Bad Stock", openingValue: 100, confirm: true });
+  check("openingValue without openingQty rejected before Tally", r.isError && /requires openingQty/.test(r.text) && mock.state.imports.length === importsBeforeStock, r.text);
+  r = await call(w, "tally_create_stock_item", { company: "Demo Traders", name: "Widget X", parent: "Products", confirm: true });
+  check("create_stock_item confirmed -> created=1", r.json?.success === true && r.json.created === 1 && mock.state.imports.length === importsBeforeStock + 1, r.text);
 
   r = await call(w, "tally_create_voucher", { company: "Demo Traders", voucherType: "Receipt", date: "2026-06-01", entries: [{ ledger: "Cash", side: "Dr", amount: 1000 }, { ledger: "ABC Traders", side: "Cr", amount: 900 }] });
   check("unbalanced voucher rejected before Tally", r.isError && /does not balance/.test(r.text), r.text);

@@ -2,9 +2,9 @@
   "manifest_version": "0.3",
   "name": "tally-claude-mcp-server",
   "display_name": "Tally Claude MCP Server",
-  "version": "1.0.0",
-  "description": "Query TallyPrime through its HTTP-XML gateway: ledgers, stock, vouchers, sales analytics, trial balance and outstandings, with guarded writes.",
-  "long_description": "Connects Claude to a locally running TallyPrime via the HTTP-XML gateway (port 9000). Includes 21 read/report/power tools plus optional create/import tools that stay off unless enabled. All requests are serialised because the Tally gateway is single threaded, and large date ranges are split by month.",
+  "version": "1.1.0",
+  "description": "Query TallyPrime through its HTTP-XML gateway: ledgers, stock items, vouchers, sales analytics, trial balance and outstandings, with guarded writes.",
+  "long_description": "Connects Claude to a locally running TallyPrime via the HTTP-XML gateway (port 9000). Includes 22 read/report/power tools plus optional create tools for ledgers, stock items and vouchers, and raw XML import. Write tools stay off unless enabled and always preview the XML before sending. All requests are serialised because the Tally gateway is single threaded, and large date ranges are split by month.",
   "author": {
     "name": "Ranji"
   },
@@ -52,7 +52,7 @@
     "TALLY_ALLOW_WRITE": {
       "type": "boolean",
       "title": "Enable write tools",
-      "description": "Allow create-ledger, create-voucher and import tools. Writes are off by default and still require confirm=true.",
+      "description": "Allow create-ledger, create-stock-item, create-voucher and import tools. Writes are off by default and still require confirm=true.",
       "required": false,
       "default": false
     },
@@ -83,7 +83,8 @@
     { "name": "tally_run_collection", "description": "Run a custom read-only TDL collection." },
     { "name": "tally_export_report", "description": "Export any native or custom TDL report by name." },
     { "name": "tally_reference", "description": "Look up confirmed Tally field names, TDL syntax and gotchas." },
-    { "name": "tally_create_ledger", "description": "Create a ledger, preview first, requires confirm=true." },
+    { "name": "tally_create_ledger", "description": "Create a ledger with GST, address and contact details, preview first, requires confirm=true." },
+    { "name": "tally_create_stock_item", "description": "Create a stock item with GST rate, HSN, opening stock and batch/godown details, preview first." },
     { "name": "tally_create_voucher", "description": "Create a balanced accounting or item voucher, preview first." },
     { "name": "tally_import_xml", "description": "Import raw Tally XML with dry run and delete guards." }
   ],

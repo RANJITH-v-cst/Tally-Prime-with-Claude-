@@ -18,7 +18,7 @@ Claude Desktop  <-- MCP (stdio) -->  tally-claude-mcp-server  <-- HTTP-XML :9000
 cd tally-claude-mcp-server
 npm install
 npm run build
-npm test          # runs 46 checks against a built-in fake Tally gateway (no Tally needed)
+npm test          # runs 52 checks against a built-in fake Tally gateway (no Tally needed)
 ```
 
 Requires Node 18+.
@@ -42,7 +42,7 @@ Optional remote/HTTP mode (for other MCP clients): `MCP_AUTH_TOKEN=<long-random>
 | `TALLY_CACHE_TTL_SECONDS` | `30` | Master-data cache (0 = off) |
 | `MCP_HTTP_HOST/PORT`, `MCP_AUTH_TOKEN` | `127.0.0.1` / `3333` / none | HTTP mode only |
 
-## Tools (21)
+## Tools (22)
 
 **Connection / masters**
 `tally_status` · `tally_list_companies` · `tally_list_ledgers` (group, search, GST/contact/address, bank details) · `tally_get_ledger` · `tally_list_stock_items` (qty, value, optional HSN) · `tally_list_masters` (groups, godowns, units, voucher types, cost centres...) · `tally_clear_cache`
@@ -57,7 +57,9 @@ Optional remote/HTTP mode (for other MCP clients): `MCP_AUTH_TOKEN=<long-random>
 `tally_run_collection` (any TDL collection: fetch, compute, filter, child-of; read-only) · `tally_export_report` (any native or custom TDL report by name) · `tally_reference` (confirmed fields / syntax / gotchas)
 
 **Guarded writes** (need `TALLY_ALLOW_WRITE=1`)
-`tally_create_ledger` · `tally_create_voucher` (Receipt / Payment / Journal / Contra / item invoices) · `tally_import_xml` (raw Import Data)
+`tally_create_ledger` (GST registration, mailing address, contacts, bill-wise) · `tally_create_stock_item` (GST rate split into CGST/SGST/IGST, HSN, opening stock, batch/godown) · `tally_create_voucher` (Receipt / Payment / Journal / Contra / item invoices) · `tally_import_xml` (raw Import Data)
+
+The field names for the create tools were taken from TallyPrime master exports (`accounting.json` / `inventory.json`): `LEDGSTREGDETAILS.LIST`, `LEDMAILINGDETAILS.LIST`, `CONTACTDETAILS.LIST`, `GSTDETAILS.LIST`, `HSNDETAILS.LIST`, `BATCHALLOCATIONS.LIST`, etc. The parent group, stock group, category, unit and godown must already exist in Tally.
 
 Also exposed: resources `tally://reference/*` and `tally://server/settings`, and prompts `daybook_review`, `receivables_followup`, `sales_review`, `ledger_reconcile`, `tdl_helper`.
 
@@ -85,14 +87,17 @@ Also exposed: resources `tally://reference/*` and `tally://server/settings`, and
 - "Receivables ageing as on today. Draft reminder messages for the top 5 overdue parties."
 - "Run a collection of Stock Items where closing balance is negative."
 - "Write a TDL to add a Contact No. field to the Ledger master. Check field names first."
+- "Create a ledger named 'ABC Traders' under Sundry Debtors with GSTIN 33AAAAA0000A1Z5, Tamil Nadu as state, and bill-wise tracking on. Show me the XML first."
+- "Create a stock item 'Widget X' under Products, unit Nos, 18% GST, HSN 85044030, opening 10 Nos worth 1000 in Main Location. Preview it first."
 
 ## Validation status (please read)
 
-The 46 automated checks run against a **mock** gateway that reproduces Tally's XML shapes and quirks. They prove the server logic, filtering, chunking, queueing, error handling and write guards. They do **not** prove every TDL method name against your TallyPrime release. The following depend on live Tally behaviour and are the first things to verify on your system (each returns a clear Tally error if a name is wrong, and `tally_run_collection` lets you test alternatives quickly):
+The 52 automated checks run against a **mock** gateway that reproduces Tally's XML shapes and quirks. They prove the server logic, filtering, chunking, queueing, error handling and write guards. They do **not** prove every TDL method name against your TallyPrime release. The following depend on live Tally behaviour and are the first things to verify on your system (each returns a clear Tally error if a name is wrong, and `tally_run_collection` lets you test alternatives quickly):
 
 - stock `ClosingRate` and the optional HSN compute (`$$GetInfoFromHierarchy`)
 - `Bills Receivable` / `Bills Payable` report tags (`BILLFIXED`, `BILLCL`, `BILLDUE`, `BILLOVERDUE`)
-- item-invoice voucher XML in `tally_create_voucher` (GST ledgers, batch/godown requirements vary by company configuration). Test on a copy company first.
+- item-invoice voucher XML in `tally_create_voucher` (GST ledgers, batch/godown requirements vary by company configuration)
+- GST/HSN/batch XML in `tally_create_stock_item` and GST/mailing XML in `tally_create_ledger` (field names come from exports, but Tally may require company-specific defaults). Preview first and test on a copy company.
 
 ## Troubleshooting
 

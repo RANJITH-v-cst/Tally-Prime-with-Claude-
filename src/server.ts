@@ -6,7 +6,7 @@ import { registerWriteTools } from "./tools/write.js";
 import { registerPrompts, registerResources } from "./resources.js";
 
 export const SERVER_NAME = "tally-claude-mcp-server";
-export const SERVER_VERSION = "1.0.0";
+export const SERVER_VERSION = "1.1.0";
 
 export function createServer(): McpServer {
   const server = new McpServer(
